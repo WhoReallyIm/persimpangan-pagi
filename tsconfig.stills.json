@@ -1,0 +1,4 @@
+{
+  "compilerOptions": { "target": "es2022", "module": "es2022", "moduleResolution": "bundler", "lib": ["es2022", "dom"], "strict": true, "outDir": "out/js", "rootDir": "src/persimpangan", "types": [] },
+  "files": ["src/persimpangan/world.ts"]
+}
