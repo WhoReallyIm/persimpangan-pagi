@@ -1,0 +1,249 @@
+name: Render Persimpangan Pagi
+
+# Komposisi "Persimpangan" (src/index.ts, sesuai package.json / Root.tsx): 1080x1920 @ 30 fps, 2490 frame (83 dtk).
+# Keluaran penuh = skala 4/3 -> 1440x2560 (skala dikirim sebagai 1.3333333333333333 supaya hasilnya tepat 1440x2560).
+#
+# Render paralel: 2490 frame dipecah 15 potongan (135-195 frame). Setiap batas adegan
+# (330/630/810/1200/1590/1890/2220) juga batas potongan; adegan panjang dibelah dua. Tiap potongan dirender di runner sendiri TANPA audio (--muted),
+# digabung tanpa encode ulang (ffmpeg -c copy), lalu "public/nah ini.mp3" dipasang sebagai AAC dan dipotong tepat 83 dtk.
+# Audio sengaja dipasang di tahap gabung, bukan per potongan, agar tidak ada celah/klik di sambungan AAC.
+on:
+  workflow_dispatch:
+    inputs:
+      scale:
+        description: "Skala render (1.3333333333333333 = 1440x2560; 1 = 1080x1920; 0.5 = pratinjau)"
+        default: "1.3333333333333333"
+      crf:
+        description: "CRF h264 (lebih kecil = lebih bagus)"
+        default: "16"
+      stills_only:
+        description: "Hanya render 1 still per shot (27 gambar, skala 0.5) untuk cek tampilan, tanpa video"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  TOTAL_FRAMES: 2490
+  FPS: 30
+  BASE_WIDTH: 1080
+  BASE_HEIGHT: 1920
+  AUDIO_FILE: public/nah ini.mp3
+  CHROME_LIBS: libnss3 libdbus-1-3 libatk1.0-0 libgbm-dev libasound2 libxrandr2 libxkbcommon-dev libxfixes3 libxcomposite1 libxdamage1 libatk-bridge2.0-0 libpango-1.0-0 libcairo2 libcups2
+
+jobs:
+  check:
+    name: Cek proyek, audio, dan WebGL2 headless
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      SCALE: ${{ inputs.scale }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: File audio ada
+        run: |
+          test -s "$AUDIO_FILE" || { echo "::error::File audio '$AUDIO_FILE' tidak ada di repo (huruf kecil semua, ada spasi)"; exit 1; }
+          ls -l "$AUDIO_FILE"
+
+      - name: Pustaka sistem untuk Chrome
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y $CHROME_LIBS
+      - run: npm install --no-audit --no-fund
+      - name: Skrip check:story (hanya bila ada di package.json)
+        run: npm run check:story --if-present
+      - name: Typecheck (tidak memblokir render; periksa log bila merah)
+        run: npm run typecheck
+        continue-on-error: true
+
+      - name: Pastikan layar bersih (tanpa subtitel/teks judul)
+        run: |
+          if grep -rnEi "subtitle|caption|fillText|<text[ >]|<h[1-6][ >]|@remotion/captions|@remotion/google-fonts|loadFont" src --include=*.ts --include=*.tsx; then
+            echo "::warning::Ada kode yang tampak menggambar teks (lihat baris di atas). Pastikan tidak tampil di video."
+          else
+            echo "Tidak ada kode teks/subtitel di src/."
+          fi
+
+      - name: Unduh Chrome Headless Shell
+        run: npx remotion browser ensure
+      - name: Daftar komposisi (harus ada Persimpangan 1080x1920, 2490 frame)
+        run: npx remotion compositions src/index.ts --gl=swangle
+      - name: Uji WebGL2 + ukuran keluaran (satu still di frame 700, adegan jatuh)
+        run: |
+          mkdir -p out
+          npx remotion still src/index.ts Persimpangan out/smoke.png --frame=700 --scale="$SCALE" --gl=swangle --timeout=120000
+          node -e '
+            const b = require("fs").readFileSync("out/smoke.png");
+            const s = Number(process.env.SCALE);
+            const w = b.readUInt32BE(16), h = b.readUInt32BE(20);
+            const ew = Math.round(+process.env.BASE_WIDTH * s), eh = Math.round(+process.env.BASE_HEIGHT * s);
+            console.log("still:", w + "x" + h, "diharapkan:", ew + "x" + eh, "ukuran:", b.length, "byte");
+            if (w !== ew || h !== eh) { console.error("::error::Ukuran still tidak sesuai skala"); process.exit(1); }
+            if (b.length < 20000) console.log("::warning::Still sangat kecil, kemungkinan WebGL gagal dan kanvas kosong. Cek artefak smoke-still.");
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smoke-still
+          path: out/smoke.png
+          retention-days: 7
+
+  stills:
+    name: Still per shot
+    if: ${{ inputs.stills_only }}
+    needs: check
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Pustaka sistem untuk Chrome
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y $CHROME_LIBS
+      - run: npm install --no-audit --no-fund
+      - run: npx remotion browser ensure
+      - name: Render still (frame tengah tiap shot, dibaca dari src/persimpangan/shots.ts)
+        run: |
+          mkdir -p out/stills
+          PAIRS=$(node -e '
+            const t = require("fs").readFileSync("src/persimpangan/shots.ts", "utf8");
+            console.log([...t.matchAll(/"id":"(\w+)","a":(\d+),"b":(\d+)/g)].map(m => m[1] + ":" + Math.floor((+m[2] + +m[3]) / 2)).join(" "));
+          ')
+          echo "$PAIRS"
+          for p in $PAIRS; do
+            id=${p%%:*}; f=${p##*:}
+            npx remotion still src/index.ts Persimpangan "out/stills/shot-$id-f$f.png" --frame=$f --scale=0.5 --gl=swangle --timeout=120000
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stills
+          path: out/stills
+
+  render:
+    name: Potongan ${{ matrix.idx }} (f${{ matrix.start }}-${{ matrix.end }})
+    if: ${{ !inputs.stills_only }}
+    needs: check
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    env:
+      SCALE: ${{ inputs.scale }}
+      CRF: ${{ inputs.crf }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # adegan 1 (0-329) | adegan 2 (330-629) | adegan 3 (630-809)
+          - { idx: "00", start: 0, end: 164 }
+          - { idx: "01", start: 165, end: 329 }
+          - { idx: "02", start: 330, end: 479 }
+          - { idx: "03", start: 480, end: 629 }
+          - { idx: "04", start: 630, end: 809 }
+          # adegan 4 (810-1199) | adegan 5 (1200-1589)
+          - { idx: "05", start: 810, end: 1004 }
+          - { idx: "06", start: 1005, end: 1199 }
+          - { idx: "07", start: 1200, end: 1394 }
+          - { idx: "08", start: 1395, end: 1589 }
+          # adegan 6 (1590-1889) | adegan 7 (1890-2219) | adegan 8 (2220-2489)
+          - { idx: "09", start: 1590, end: 1739 }
+          - { idx: "10", start: 1740, end: 1889 }
+          - { idx: "11", start: 1890, end: 2054 }
+          - { idx: "12", start: 2055, end: 2219 }
+          - { idx: "13", start: 2220, end: 2354 }
+          - { idx: "14", start: 2355, end: 2489 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Pustaka sistem untuk Chrome
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y $CHROME_LIBS
+      - run: npm install --no-audit --no-fund
+      - run: npx remotion browser ensure
+      - name: Render potongan
+        run: |
+          mkdir -p out
+          npx remotion render src/index.ts Persimpangan "out/part-${{ matrix.idx }}.mp4" \
+            --frames=${{ matrix.start }}-${{ matrix.end }} \
+            --codec=h264 --crf="$CRF" --scale="$SCALE" --pixel-format=yuv420p \
+            --muted --gl=swangle --concurrency=2 --timeout=120000
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.idx }}
+          path: out/part-${{ matrix.idx }}.mp4
+          if-no-files-found: error
+          compression-level: 0
+
+  join:
+    name: Gabung, pasang audio, verifikasi
+    if: ${{ !inputs.stills_only }}
+    needs: render
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      SCALE: ${{ inputs.scale }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: public
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: ffmpeg
+        run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          merge-multiple: true
+          path: parts
+
+      - name: Gabung tanpa encode ulang
+        run: |
+          ls -l parts
+          test "$(ls parts/part-*.mp4 | wc -l)" -eq 15 || { echo "::error::Harus ada 15 potongan"; exit 1; }
+          for f in $(ls parts/part-*.mp4 | sort); do echo "file '$PWD/$f'"; done > list.txt
+          cat list.txt
+          ffmpeg -y -f concat -safe 0 -i list.txt -c copy -an video-only.mp4
+
+      - name: Pasang audio (public/nah ini.mp3) dan potong tepat 83 detik
+        run: |
+          AUDIO_DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$AUDIO_FILE")
+          echo "durasi audio: $AUDIO_DUR dtk"
+          node -e 'if (+process.argv[1] < 83.0) { console.error("::error::Audio lebih pendek dari video (83 dtk)"); process.exit(1); }' "$AUDIO_DUR"
+          ffmpeg -y -i video-only.mp4 -i "$AUDIO_FILE" \
+            -map 0:v:0 -map 1:a:0 \
+            -c:v copy -c:a aac -b:a 192k -ar 48000 -ac 2 \
+            -t 83 -movflags +faststart persimpangan-pagi.mp4
+
+      - name: Verifikasi (2490 frame, 30 fps, ukuran sesuai skala, 1 jalur audio AAC, durasi 83 dtk)
+        run: |
+          W=$(node -e 'console.log(Math.round(+process.env.BASE_WIDTH * Number(process.env.SCALE)))')
+          H=$(node -e 'console.log(Math.round(+process.env.BASE_HEIGHT * Number(process.env.SCALE)))')
+          echo "ukuran diharapkan: ${W}x${H}"
+          ffprobe -v error -select_streams v:0 -count_frames \
+            -show_entries stream=codec_name,pix_fmt,nb_read_frames,r_frame_rate,width,height -of default=nw=1 persimpangan-pagi.mp4 | tee probe.txt
+          grep -qx "codec_name=h264" probe.txt
+          grep -qx "pix_fmt=yuv420p" probe.txt
+          grep -qx "nb_read_frames=$TOTAL_FRAMES" probe.txt
+          grep -qx "r_frame_rate=$FPS/1" probe.txt
+          grep -qx "width=$W" probe.txt
+          grep -qx "height=$H" probe.txt
+          test "$(ffprobe -v error -select_streams a -show_entries stream=codec_name -of csv=p=0 persimpangan-pagi.mp4)" = "aac"
+          DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 persimpangan-pagi.mp4)
+          echo "durasi file: $DUR dtk"
+          node -e 'const d = +process.argv[1]; if (d < 82.95 || d > 83.05) { console.error("::error::Durasi di luar 83 dtk"); process.exit(1); }' "$DUR"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: persimpangan-pagi
+          path: persimpangan-pagi.mp4
+          if-no-files-found: error
+          compression-level: 0
